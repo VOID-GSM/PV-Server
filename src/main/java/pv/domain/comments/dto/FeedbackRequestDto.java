@@ -25,10 +25,16 @@ public class FeedbackRequestDto {
     public record Create(
             @NotNull TargetType targetType,
             @NotNull Long targetId,
-            @NotNull Scope scope,
+            Scope scope,
             List<Long> memberIds,
             @Size(max = 500) String message
     ) {
+        public Create {
+            if (scope == null) {
+                scope = Scope.MEMBERS;
+            }
+        }
+
         @AssertTrue(message = "특정 사람을 선택해야 합니다.")
         public boolean isMembersValid() {
             return scope != Scope.MEMBERS || (memberIds != null && !memberIds.isEmpty());
