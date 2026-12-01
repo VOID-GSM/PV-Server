@@ -18,6 +18,10 @@ import pv.domain.member.entity.MemberStatus;
 import pv.domain.member.repository.MemberRepository;
 
 import java.util.List;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.HashSet;
 import pv.domain.notification.entity.NotificationType;
 import pv.domain.notification.service.NotificationService;
@@ -42,8 +46,21 @@ public class CommentService {
     @Transactional(readOnly = true)
     public List<CommentDto.Response> getComments(Long memberId, TargetType type, Long targetId) {
         Member me = getJoinedMember(memberId);
-        return commentRepository.findByTeamIdAndTargetTypeAndTargetIdOrderByCreatedAtAsc(me.getTeamId(), type, targetId)
-                .stream().map(CommentDto.Response::from).toList();
+        List<Comment> comments = commentRepository
+                .findByTeamIdAndTargetTypeAndTargetIdOrderByCreatedAtAsc(me.getTeamId(), type, targetId);
+        if (comments.isEmpty()) {
+            return List.of();
+        }
+
+        // 작성자 이름은 댓글 수와 상관없이 쿼리 1번으로 조회 (N+1 방지)
+        Set<Long> authorIds = comments.stream().map(Comment::getAuthorId).collect(Collectors.toSet());
+        // 이름이 null이어도 안전하게 담기 위해 toMap 대신 HashMap 사용
+        Map<Long, String> names = new HashMap<>();
+        memberRepository.findNamesByIds(authorIds).forEach(row -> names.put(row.getId(), row.getName()));
+
+        return comments.stream()
+                .map(c -> CommentDto.Response.from(c, names.get(c.getAuthorId())))
+                .toList();
     }
 
     public CommentDto.Response create(Long memberId, CommentDto.Create req) {
@@ -54,11 +71,11 @@ public class CommentService {
 
         notifyTargetAuthor(me, req.targetType(), req.targetId());   // ← 추가
 
-        return CommentDto.Response.from(saved);
+        return CommentDto.Response.from(saved, me.getName());
     }
 
     public CommentDto.Response update(Long memberId, Long commentId, CommentDto.Update req) {
-        getJoinedMember(memberId);
+        Member me = getJoinedMember(memberId);
         Comment comment = getComment(commentId);
         if (!comment.isAuthor(memberId)) {
             throw new CustomException(HttpStatus.FORBIDDEN, "본인 댓글만 수정할 수 있습니다.");
@@ -66,7 +83,7 @@ public class CommentService {
         comment.edit(req.content());
         // @UpdateTimestamp 는 flush 시점에 갱신되므로, 응답의 updatedAt 반영을 위해 명시적 flush함
         commentRepository.flush();
-        return CommentDto.Response.from(comment);
+        return CommentDto.Response.from(comment, me.getName());
     }
 
     // Member 머지 후 관리자 삭제 허용 재구현 할 예정
@@ -74,25 +91,25 @@ public class CommentService {
         Member me = getJoinedMember(memberId);
         Comment comment = getComment(commentId);
         boolean leaderOfTeam = me.isLeader() && me.getTeamId().equals(comment.getTeamId());
-             if (!comment.isAuthor(memberId) && !leaderOfTeam) {
-                 throw new CustomException(HttpStatus.FORBIDDEN, "댓글을 삭제할 권한이 없습니다.");
-             }
+        if (!comment.isAuthor(memberId) && !leaderOfTeam) {
+            throw new CustomException(HttpStatus.FORBIDDEN, "댓글을 삭제할 권한이 없습니다.");
+        }
         commentRepository.delete(comment);
     }
 
     public List<FeedbackRequestDto.Response> requestFeedback(Long memberId, FeedbackRequestDto.Create req) {
         Member me = getJoinedMember(memberId);
+        validateTargetAuthor(memberId, req.targetType(), req.targetId());
         Long teamId = me.getTeamId();
-        int myGen = me.getGeneration().getNumber();
 
         List<Long> receivers = switch (req.scope()) {
             case MEMBERS -> req.memberIds() == null || req.memberIds().isEmpty()
                     ? List.of()
                     : memberRepository.findJoinedIds(teamId, req.memberIds());
-            case SENIOR_ALL -> memberRepository.findSeniorIds(teamId, myGen);
+            case SENIOR_ALL -> memberRepository.findSeniorIds(teamId, myGeneration(me));
             case SENIOR_SAME_MAJOR -> me.getMajors().isEmpty()
                     ? List.of()
-                    : memberRepository.findSeniorIdsByMajors(teamId, myGen, me.getMajors());
+                    : memberRepository.findSeniorIdsByMajors(teamId, myGeneration(me), me.getMajors());
         };
 
         var alreadyPending = new HashSet<>(
@@ -127,6 +144,29 @@ public class CommentService {
             throw new CustomException(HttpStatus.FORBIDDEN, "요청받은 사람만 완료할 수 있습니다.");
         }
         request.complete();
+    }
+
+    // 피드백 요청은 본인 글(정리글/업무일지/제출물)에만 보낼 수 있다
+    private void validateTargetAuthor(Long memberId, TargetType type, Long targetId) {
+        Long authorId = switch (type) {
+            case NOTE -> postRepository.findAuthorIdById(targetId).orElse(null);
+            case WORKLOG -> worklogRepository.findAuthorIdById(targetId).orElse(null);
+            case SUBMISSION -> submissionRepository.findSubmitterIdById(targetId).orElse(null);
+        };
+        if (authorId == null) {
+            throw new CustomException(HttpStatus.NOT_FOUND, "피드백을 요청할 글을 찾을 수 없습니다.");
+        }
+        if (!authorId.equals(memberId)) {
+            throw new CustomException(HttpStatus.FORBIDDEN, "본인 글에만 피드백을 요청할 수 있습니다.");
+        }
+    }
+
+    // 선배 범위는 내 기수가 있어야 계산할 수 있다
+    private int myGeneration(Member me) {
+        if (me.getGeneration() == null || me.getGeneration().getNumber() == null) {
+            throw new CustomException(HttpStatus.BAD_REQUEST, "기수 정보가 없어 선배에게 요청할 수 없습니다.");
+        }
+        return me.getGeneration().getNumber();
     }
 
     // 공통 부분

@@ -26,6 +26,7 @@ import pv.domain.member.repository.MemberRepository;
 import pv.global.exception.CustomException; // 패키지 경로는 실제 위치에 맞게 수정
 import pv.global.security.JwtProvider;
 
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
@@ -37,6 +38,9 @@ public class AuthService {
 
     private static final long REFRESH_TOKEN_DAYS = 30;
 
+    // 초대 링크 기본 사용 횟수 (여러 명이 쓸 링크는 부장이 maxUses로 직접 지정)
+    private static final int DEFAULT_INVITE_MAX_USES = 1;
+
     private final InviteRepository inviteRepository;
     private final TeamRepository teamRepository;
     private final MemberRepository memberRepository;
@@ -44,6 +48,7 @@ public class AuthService {
     private final RefreshTokenRepository refreshTokenRepository;
     private final ReEntryLinkRepository reEntryLinkRepository;
     private final JwtProvider jwtProvider;
+    private final Clock clock;
 
     // ===== 초대 링크 =====
 
@@ -52,7 +57,8 @@ public class AuthService {
         validateLeader(loginMemberId, teamId);
 
         LocalDateTime expiresAt = request == null ? null : request.expiresAt();
-        Integer maxUses = request == null ? null : request.maxUses();
+        // 사용 횟수를 지정하지 않으면 1회용 (예전 링크로 재가입해 중복 계정이 생기는 것 방지)
+        Integer maxUses = request == null || request.maxUses() == null ? DEFAULT_INVITE_MAX_USES : request.maxUses();
 
         Invite invite = inviteRepository.save(new Invite(teamId, generateCode(), expiresAt, maxUses));
         return new InviteCreateResponse(invite.getId(), invite.getCode(), invite.getExpiresAt(), invite.getMaxUses());
@@ -80,6 +86,14 @@ public class AuthService {
         Invite invite = inviteRepository.findByIdAndTeamId(inviteId, teamId)
                 .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "존재하지 않는 초대 링크입니다."));
         inviteRepository.delete(invite);
+    }
+
+    // 팀 초대 링크 목록 (부장). 최신순, 만료/소진된 링크도 상태와 함께 반환
+    public List<InviteListResponse> getInvites(Long loginMemberId, Long teamId) {
+        validateLeader(loginMemberId, teamId);
+        return inviteRepository.findAllByTeamIdOrderByIdDesc(teamId).stream()
+                .map(InviteListResponse::from)
+                .toList();
     }
 
     // ===== 가입 =====
@@ -119,6 +133,12 @@ public class AuthService {
                 .toList();
     }
 
+    // 승인 기능 여부 조회 (부장)
+    public TeamSettingsResponse getSettings(Long loginMemberId, Long teamId) {
+        validateLeader(loginMemberId, teamId);
+        return new TeamSettingsResponse(findTeam(teamId).isApprovalRequired());
+    }
+
     @Transactional
     public void updateSettings(Long loginMemberId, Long teamId, TeamSettingsUpdateRequest request) {
         validateLeader(loginMemberId, teamId);
@@ -139,7 +159,7 @@ public class AuthService {
     // ===== 세션 =====
 
     @Transactional
-    public TokenRefreshResponse refresh(TokenRefreshRequest request) {
+    public RefreshSessionResponse refresh(TokenRefreshRequest request) {
         RefreshToken saved = refreshTokenRepository.findByToken(request.refreshToken())
                 .orElseThrow(() -> error(HttpStatus.UNAUTHORIZED, "유효하지 않은 refresh 토큰입니다."));
 
@@ -148,9 +168,19 @@ public class AuthService {
             throw error(HttpStatus.UNAUTHORIZED, "만료된 refresh 토큰입니다.");
         }
 
+        // 승인 대기/가입 여부를 프론트가 문구 대신 값으로 구분할 수 있게 함께 내려줌
+        Member member = findMember(saved.getMemberId());
+        if (member.isLeft()) {
+            refreshTokenRepository.delete(saved);
+            throw error(HttpStatus.UNAUTHORIZED, "탈퇴한 멤버입니다.");
+        }
+
         // 토큰 값은 유지하고 만료일만 오늘부터 30일로 연장
         saved.extend(LocalDateTime.now().plusDays(REFRESH_TOKEN_DAYS));
-        return new TokenRefreshResponse(jwtProvider.createAccessToken(saved.getMemberId()), saved.getToken());
+        return new RefreshSessionResponse(
+                jwtProvider.createAccessToken(saved.getMemberId()),
+                saved.getToken(),
+                member.getStatus());
     }
 
     // ===== 재입장 =====
@@ -159,6 +189,9 @@ public class AuthService {
     public ReEntryLinkCreateResponse createReEntryLink(Long loginMemberId, Long memberId) {
         Member target = findMember(memberId);
         validateLeader(loginMemberId, target.getTeamId());
+        if (target.isLeft()) {
+            throw error(HttpStatus.CONFLICT, "탈퇴한 멤버입니다.");
+        }
 
         // 멤버당 링크 1개 -> 새로 발급하면 본인 확인 API에서도 같은 링크로 바뀜
         ReEntryLink link = reEntryLinkRepository.findByMemberId(memberId).orElse(null);
@@ -166,27 +199,43 @@ public class AuthService {
             link = reEntryLinkRepository.save(new ReEntryLink(memberId, generateCode()));
         } else {
             link.regenerate(generateCode());
+            // 재발급 = 기존 코드 유출 대응. 그 코드로 로그인한 기기까지 모두 로그아웃시키고,
+            // 본인은 새 코드로 다시 들어온다.
+            // 단, 부장은 재발급해 줄 사람이 없으므로(팀에 1명) 절대 로그아웃시키지 않는다. (본인 재발급 포함)
+            if (!target.isLeader()) {
+                refreshTokenRepository.deleteAllByMemberId(memberId);
+            }
         }
         return new ReEntryLinkCreateResponse(memberId, link.getCode());
     }
 
     @Transactional
     public ReEntryUseResponse useReEntryLink(String reEntryCode) {
-        ReEntryLink link = reEntryLinkRepository.findByCode(reEntryCode)
+        ReEntryLink link = reEntryLinkRepository.findWithLockByCode(reEntryCode)
                 .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "유효하지 않은 재입장 링크입니다."));
         Member member = findMember(link.getMemberId());
+        if (member.isLeft()) {
+            throw error(HttpStatus.FORBIDDEN, "탈퇴한 멤버입니다.");
+        }
         Team team = findTeam(member.getTeamId());
 
         // 승인 기능이 켜져 있으면 다시 가입 승인 필요 (부장은 제외)
         member.reEnter(team.isApprovalRequired());
 
         TokenRefreshResponse tokens = issueTokens(member.getId());
-        return new ReEntryUseResponse(member.getId(), member.getStatus(), tokens.accessToken(), tokens.refreshToken());
+
+        // 재입장 코드는 1회용: 사용하면 바로 새 코드로 바꾼다. (유출된 코드는 한 번만 쓸 수 있음)
+        link.regenerate(generateCode());
+
+        return new ReEntryUseResponse(member.getId(), member.getStatus(), tokens.accessToken(), tokens.refreshToken(),
+                link.getCode());
     }
 
     @Transactional
     public ReEntryLinkGetResponse getMyReEntryLink(Long loginMemberId) {
-        findMember(loginMemberId);
+        if (findMember(loginMemberId).isLeft()) {
+            throw error(HttpStatus.FORBIDDEN, "탈퇴한 멤버입니다.");
+        }
 
         // 아직 발급된 링크가 없으면 자동 생성
         ReEntryLink link = reEntryLinkRepository.findByMemberId(loginMemberId)
@@ -215,6 +264,35 @@ public class AuthService {
     private Team findTeam(Long teamId) {
         return teamRepository.findById(teamId)
                 .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "존재하지 않는 팀입니다."));
+    }
+
+    // 이 기기 로그아웃 (로그인 필요). 비밀번호가 없어 모든 기기가 로그아웃되면 계정을 잃을 수 있으므로
+    // 로그인된 기기가 하나만 남았으면 로그아웃을 막는다.
+    @Transactional
+    public void logout(Long loginMemberId, String refreshToken) {
+        // 부장은 로그아웃 불가: 부장이 잠기면 재입장 코드를 재발급해 줄 사람이 없다.
+        if (findMember(loginMemberId).isLeader()) {
+            throw error(HttpStatus.FORBIDDEN, "부장은 로그아웃할 수 없습니다.");
+        }
+
+        RefreshToken token = refreshTokenRepository.findByToken(refreshToken)
+                .filter(t -> t.getMemberId().equals(loginMemberId))
+                .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "유효하지 않은 refresh 토큰입니다."));
+
+        // 이미 만료된 토큰은 기기 수에 포함되지 않으므로 그냥 정리한다.
+        if (token.getExpiresAt().isAfter(LocalDateTime.now(clock))
+                && refreshTokenRepository.countByMemberIdAndExpiresAtAfter(loginMemberId, LocalDateTime.now(clock)) <= 1) {
+            throw error(HttpStatus.CONFLICT, "마지막 기기는 로그아웃할 수 없습니다.");
+        }
+
+        refreshTokenRepository.delete(token);
+    }
+
+    // 내 계정에 로그인된 기기 수 (로그인 필요)
+    public ConnectedDeviceCountResponse getMyDeviceCount(Long loginMemberId) {
+        findMember(loginMemberId);
+        return new ConnectedDeviceCountResponse(
+                refreshTokenRepository.countByMemberIdAndExpiresAtAfter(loginMemberId, LocalDateTime.now(clock)));
     }
 
     private Member findMember(Long memberId) {

@@ -2,6 +2,8 @@ package pv.domain.notice.service;
 
 import org.springframework.context.ApplicationEventPublisher;
 import pv.domain.notification.event.DiscordNoticeEvent;
+import pv.domain.notification.message.DiscordMessageFormatter;
+import pv.domain.notification.service.DiscordSettingService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
@@ -62,18 +64,19 @@ public class NoticeService {
     private final GenerationRepository generationRepository;
     private final NotificationService notificationService;
     private final ApplicationEventPublisher eventPublisher;
+    private final DiscordSettingService discordSettingService;
     private final FileService fileService;
 
     // ===== 목록 / 상세 =====
 
     // 내가 대상인 공지만 최신순으로 조회한다. (수신자 row가 있는 사람만 결과가 나오므로 별도 멤버 조회가 필요 없다)
-    public NoticeListResponse getNotices(Long loginMemberId, Long cursor, int size) {
+    public NoticeListResponse getNotices(Long loginMemberId, Long cursor, int size, Long activityId) {
         int limit = Math.min(Math.max(size, 1), MAX_SIZE);
         long from = cursor == null ? Long.MAX_VALUE : cursor;
 
         // 한 건 더 조회해서 다음 페이지가 있는지 판단한다.
         List<NoticeSummaryRow> rows = recipientRepository
-                .findSummaries(loginMemberId, from, PageRequest.of(0, limit + 1));
+                .findSummaries(loginMemberId, from, activityId, PageRequest.of(0, limit + 1));
 
         boolean hasNext = rows.size() > limit;
         List<NoticeSummaryRow> page = hasNext ? rows.subList(0, limit) : rows;
@@ -149,12 +152,10 @@ public class NoticeService {
 
         notificationService.send(
                 NotificationType.NOTICE, "[공지] " + notice.getTitle(), notice.getId(), recipientIds);
-        eventPublisher.publishEvent(
-                new DiscordNoticeEvent(
-                        notice.getTeamId(),
-                        "[공지] " + notice.getTitle()
-                )
-        );
+        if (request.discordEnabled()) {
+            notice.enableDiscord();
+            sendDiscord(notice, recipientIds, false);
+        }
 
         return NoticeDetailResponse.of(notice, me.getName(), true);
     }
@@ -264,6 +265,7 @@ public class NoticeService {
         notice.markReminded(now);
         int reminded = notificationService.send(
                 NotificationType.NOTICE, "[재알림] " + notice.getTitle(), noticeId, unreadIds);
+        sendDiscord(notice, unreadIds, true);
 
         return new NoticeRemindResponse(reminded);
     }
@@ -371,6 +373,55 @@ public class NoticeService {
             recipientRepository.insertAll(
                     noticeId, memberIds.subList(i, Math.min(i + INSERT_CHUNK_SIZE, memberIds.size())));
         }
+    }
+
+    // ===== 디스코드 =====
+
+    // '디스코드 웹훅'을 선택한 공지만 보낸다. 보드 범위는 보내지 않는다.
+    // 디스코드 채널은 팀 전체가 볼 수 있으므로 본문은 팀 전체 공지만 보내고, 나머지는 제목만 보낸다.
+    // - 팀 전체: @everyone / 제목 / > 본문(파일 참조는 [첨부파일])
+    // - 기수·전공: 기수/전공 역할 멘션 / 제목
+    // - 활동: 대상 참여자 멘션 (재알림은 안 읽은 사람만) / 제목
+    // 재알림은 제목 앞에 [재알림]을 붙인다.
+    private void sendDiscord(Notice notice, List<Long> memberIds, boolean remind) {
+        if (!notice.isDiscordEnabled() || notice.getScope() == NoticeScope.BOARD) {
+            return;
+        }
+
+        String headline = remind ? "[재알림] " + notice.getTitle() : notice.getTitle();
+
+        DiscordNoticeEvent event = switch (notice.getScope()) {
+            case ALL -> new DiscordNoticeEvent(
+                    notice.getTeamId(),
+                    DiscordMessageFormatter.compose(
+                            DiscordMessageFormatter.EVERYONE,
+                            headline,
+                            DiscordMessageFormatter.quote(
+                                    DiscordMessageFormatter.replaceFileReferences(notice.getContent()))),
+                    true, Set.of(), Set.of());
+            case TARGET -> {
+                List<String> roleIds = discordSettingService.findRoleIds(
+                        notice.getTeamId(), notice.getTargetGenerationIds(), notice.getTargetMajors());
+                yield new DiscordNoticeEvent(
+                        notice.getTeamId(),
+                        DiscordMessageFormatter.compose(
+                                DiscordMessageFormatter.roleMentions(roleIds), headline, ""),
+                        false, Set.copyOf(roleIds), Set.of());
+            }
+            case ACTIVITY -> {
+                List<String> userIds = memberIds.isEmpty()
+                        ? List.of()
+                        : memberRepository.findDiscordIds(memberIds);
+                yield new DiscordNoticeEvent(
+                        notice.getTeamId(),
+                        DiscordMessageFormatter.compose(
+                                DiscordMessageFormatter.userMentions(userIds), headline, ""),
+                        false, Set.of(), Set.copyOf(userIds));
+            }
+            case BOARD -> throw new IllegalStateException("보드 공지는 디스코드로 보내지 않습니다.");
+        };
+
+        eventPublisher.publishEvent(event);
     }
 
     private static <T> T requireNotNull(T value, String message) {

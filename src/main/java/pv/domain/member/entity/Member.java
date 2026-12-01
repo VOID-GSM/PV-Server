@@ -45,6 +45,10 @@ public class Member {
 
     private LocalDateTime createdAt;
 
+    // 디스코드 사용자 ID(숫자). 멘션용이며 관리자가 DB에 직접 등록한다. 없으면 멘션하지 않는다.
+    @Column(name = "discord_id", length = 20)
+    private String discordId;
+
     // 가입 시 기본 역할은 MEMBER
     public Member(Long teamId, String name, Generation generation, Set<Major> majors, MemberStatus status) {
         this.teamId = teamId;
@@ -71,6 +75,14 @@ public class Member {
                 && (roles.contains(Role.LEADER) || roles.contains(required));
     }
 
+    // 현재 활동 기수보다 낮은 기수면 선배 (기수가 없으면 선배 아님)
+    public boolean isSeniorOf(int currentGenerationNumber) {
+        return status == MemberStatus.JOINED
+                && generation != null
+                && generation.getNumber() != null
+                && generation.getNumber() < currentGenerationNumber;
+    }
+
     public boolean isJoined() {
         return this.status == MemberStatus.JOINED;
     }
@@ -79,8 +91,21 @@ public class Member {
         this.status = MemberStatus.JOINED;
     }
 
-    // 재입장: 부장은 승인 불필요, 나머지는 승인 기능이 켜져 있으면 다시 승인 대기
+    public boolean isLeft() {
+        return this.status == MemberStatus.LEFT;
+    }
+
+    // 탈퇴 처리 (부장). 작성한 기록은 남기고 상태만 바꾼다.
+    public void leave() {
+        this.status = MemberStatus.LEFT;
+    }
+
+    // 재입장: 이미 승인된 멤버는 상태 유지 (다른 기기에서 재입장해도 기존 기기가 막히지 않게)
+    // 부장은 승인 불필요, 나머지는 승인 대기 중인 경우에만 승인 기능 여부에 따라 상태 결정
     public void reEnter(boolean approvalRequired) {
+        if (this.status == MemberStatus.JOINED || this.status == MemberStatus.LEFT) {
+            return; // 탈퇴한 회원은 재입장으로 복구되지 않는다.
+        }
         if (roles.contains(Role.LEADER)) {
             this.status = MemberStatus.JOINED;
             return;
@@ -108,5 +133,12 @@ public class Member {
         if (roles.isEmpty()) {
             roles.add(Role.MEMBER);
         }
+    }
+
+    // 프로필 사진 (StoredFile ID). 없으면 null
+    private Long profileImageFileId;
+
+    public void changeProfileImage(Long fileId) {
+        this.profileImageFileId = fileId;
     }
 }

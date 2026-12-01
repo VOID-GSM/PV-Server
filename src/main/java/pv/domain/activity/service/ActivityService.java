@@ -1,6 +1,10 @@
 package pv.domain.activity.service;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.context.ApplicationEventPublisher;
+import pv.domain.notification.event.DiscordNoticeEvent;
+import pv.domain.notification.message.DiscordMessageFormatter;
+import pv.domain.notification.service.DiscordSettingService;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -55,6 +59,8 @@ public class ActivityService {
     private final MemberRepository memberRepository;
     private final GenerationRepository generationRepository;
     private final AttendanceService attendanceService; // [출석]
+    private final ApplicationEventPublisher eventPublisher;
+    private final DiscordSettingService discordSettingService;
 
     // ===== 활동 =====
 
@@ -69,18 +75,29 @@ public class ActivityService {
     ) {
         Member member = getMember(loginMemberId);
 
-        List<Activity> activities =
-                activityRepository.findAllByTeamIdOrderByIdDesc(member.getTeamId())
-                        .stream()
-                        .filter(a -> type == null || a.getType() == type)
-                        .filter(a -> status == null || a.getStatus() == status)
-                        .filter(a -> major == null
-                                || a.getTargetMajors().isEmpty()
-                                || a.getTargetMajors().contains(major))
-                        .filter(a -> generationId == null
-                                || a.getTargetGenerationIds().isEmpty()
-                                || a.getTargetGenerationIds().contains(generationId))
-                        .toList();
+        List<Activity> all = activityRepository.findAllByTeamIdOrderByIdDesc(member.getTeamId());
+        if (all.isEmpty()) {
+            return List.of();
+        }
+
+        Set<Long> myActivityIds = new HashSet<>(
+                activityMemberRepository.findActivityIdsByMemberIdAndActivityIdIn(
+                        member.getId(),
+                        all.stream().map(Activity::getId).toList()));
+
+        List<Activity> activities = all.stream()
+                .filter(a -> member.isLeader()
+                        || myActivityIds.contains(a.getId())
+                        || isEligible(member, a))
+                .filter(a -> type == null || a.getType() == type)
+                .filter(a -> status == null || a.getStatus() == status)
+                .filter(a -> major == null
+                        || a.getTargetMajors().isEmpty()
+                        || a.getTargetMajors().contains(major))
+                .filter(a -> generationId == null
+                        || a.getTargetGenerationIds().isEmpty()
+                        || a.getTargetGenerationIds().contains(generationId))
+                .toList();
 
         return toSummaries(activities, member.getId());
     }
@@ -182,6 +199,21 @@ public class ActivityService {
             );
         }
 
+        // 디스코드 알림: '디스코드 웹훅'을 선택한 경우에만 보낸다. 선택한 대상 기수/전공 역할을 멘션한다.
+        if (request.discordEnabled()) {
+            List<String> roleIds = discordSettingService.findRoleIds(activity.getTeamId(), generationIds, majors);
+            eventPublisher.publishEvent(
+                    new DiscordNoticeEvent(
+                            activity.getTeamId(),
+                            DiscordMessageFormatter.compose(
+                                    DiscordMessageFormatter.roleMentions(roleIds),
+                                    "새 활동이 생성되었어요",
+                                    DiscordMessageFormatter.quote(activity.getName())),
+                            false, Set.copyOf(roleIds), Set.of()
+                    )
+            );
+        }
+
         return ActivitySummaryResponse.of(activity, 1, true);
     }
 
@@ -230,6 +262,10 @@ public class ActivityService {
                         ))
                         .toList();
 
+        String myApplicationStatus = applicationRepository
+                .findByActivityIdAndMemberId(activityId, member.getId())
+                .map(a -> a.getStatus().name())
+                .orElse("NONE");
         return ActivityDetailResponse.of(
                 activity,
                 ActivitySummaryResponse.of(
@@ -238,12 +274,10 @@ public class ActivityService {
                         members.stream().anyMatch(m -> m.getMemberId().equals(member.getId()))),
                 generations,
                 members.stream()
-                        .map(m -> ActivityMemberResponse.of(
-                                m,
-                                names.get(m.getMemberId())
-                        ))
+                        .map(m -> ActivityMemberResponse.of(m, names.get(m.getMemberId())))
                         .toList(),
-                upcoming
+                upcoming,
+                myApplicationStatus
         );
     }
 
@@ -332,17 +366,20 @@ public class ActivityService {
 
         validateEligible(member, activity);
 
-        if (activityMemberRepository.existsByActivityIdAndMemberId(
-                activityId,
-                member.getId()
-        ) || applicationRepository.existsByActivityIdAndMemberId(
-                activityId,
-                member.getId()
-        )) {
-            throw error(
-                    HttpStatus.CONFLICT,
-                    "이미 신청했거나 참여 중인 활동입니다."
-            );
+        if (activityMemberRepository.existsByActivityIdAndMemberId(activityId, member.getId())) {
+            throw error(HttpStatus.CONFLICT, "이미 신청했거나 참여 중인 활동입니다.");
+        }
+
+        Optional<ActivityApplication> previous =
+                applicationRepository.findByActivityIdAndMemberId(activityId, member.getId());
+
+        if (previous.isPresent()) {
+            if (previous.get().getStatus() != ApplicationStatus.REJECTED) {
+                throw error(HttpStatus.CONFLICT, "이미 신청했거나 참여 중인 활동입니다.");
+            }
+            // 거절된 이전 신청서는 지우고 새로 신청
+            applicationRepository.delete(previous.get());
+            applicationRepository.flush();
         }
 
         ActivityApplication application;
@@ -380,6 +417,20 @@ public class ActivityService {
         }
 
         return ApplicationResponse.of(application, member.getName());
+    }
+
+    // 전공과 기수를 모두 만족해야 대상자. 비어 있는 조건은 전체 허용.
+    private boolean isEligible(Member member, Activity activity) {
+        Set<Major> majors = activity.getTargetMajors();
+        boolean majorOk = majors.isEmpty()
+                || !Collections.disjoint(majors, member.getMajors());
+
+        Set<Long> generationIds = activity.getTargetGenerationIds();
+        boolean generationOk = generationIds.isEmpty()
+                || (member.getGeneration() != null
+                && generationIds.contains(member.getGeneration().getId()));
+
+        return majorOk && generationOk;
     }
 
     public List<ApplicationResponse> getApplications(
@@ -980,17 +1031,13 @@ public class ActivityService {
         return member;
     }
 
-    // 다른 팀의 활동은 존재하지 않는 것처럼 404
-    private Activity getActivityOf(
-            Member member,
-            Long activityId
-    ) {
+    private Activity getActivityOf(Member member, Long activityId) {
         return activityRepository.findById(activityId)
                 .filter(a -> a.getTeamId().equals(member.getTeamId()))
-                .orElseThrow(() -> error(
-                        HttpStatus.NOT_FOUND,
-                        "존재하지 않는 활동입니다."
-                ));
+                .filter(a -> member.isLeader()
+                        || isEligible(member, a)
+                        || activityMemberRepository.existsByActivityIdAndMemberId(activityId, member.getId()))
+                .orElseThrow(() -> error(HttpStatus.NOT_FOUND, "존재하지 않는 활동입니다."));
     }
 
     // 변경 작업용: 활동 행을 잠그고 조회
