@@ -391,11 +391,15 @@ public class NoticeService {
         String headline = remind ? "[재알림] " + notice.getTitle() : notice.getTitle();
 
         DiscordNoticeEvent event = switch (notice.getScope()) {
+            // @everyone
+            // **[ 📢 전체 공지 ]**
+            // ## 제목 (재알림이면 [재알림] 제목)
+            // > 본문
             case ALL -> new DiscordNoticeEvent(
                     notice.getTeamId(),
                     DiscordMessageFormatter.compose(
-                            DiscordMessageFormatter.EVERYONE,
-                            headline,
+                            DiscordMessageFormatter.EVERYONE + "\n**[ 📢 전체 공지 ]**",
+                            "## " + headline,
                             DiscordMessageFormatter.quote(
                                     DiscordMessageFormatter.replaceFileReferences(notice.getContent()))),
                     true, Set.of(), Set.of());
@@ -409,6 +413,9 @@ public class NoticeService {
                         false, Set.copyOf(roleIds), Set.of());
             }
             case ACTIVITY -> {
+                if (remind) {
+                    yield activityRemindEvent(notice);
+                }
                 List<String> userIds = memberIds.isEmpty()
                         ? List.of()
                         : memberRepository.findDiscordIds(memberIds);
@@ -422,6 +429,34 @@ public class NoticeService {
         };
 
         eventPublisher.publishEvent(event);
+    }
+
+    // 활동 공지 재알림: 안 읽은 사람이 아니라 지금 그 활동에 참여 중인 팀원 전원을 태그한다. (작성자 제외)
+    // @참여자들
+    // **[ 🔔 활동 공지입니다 ]**
+    // ## 공지 제목
+    // 📚 활동명
+    private DiscordNoticeEvent activityRemindEvent(Notice notice) {
+        List<Long> participantIds = activityMemberRepository.findMemberIdsByActivityId(notice.getActivityId());
+        List<Long> memberIds = participantIds.isEmpty()
+                ? List.of()
+                : memberRepository.findJoinedIds(notice.getTeamId(), participantIds).stream()
+                        .filter(id -> !id.equals(notice.getAuthorId()))
+                        .toList();
+        List<String> userIds = memberIds.isEmpty() ? List.of() : memberRepository.findDiscordIds(memberIds);
+
+        String activityName = activityRepository.findById(notice.getActivityId())
+                .map(activity -> activity.getName())
+                .orElse(null);
+
+        String message = DiscordMessageFormatter.compose(
+                DiscordMessageFormatter.userMentions(userIds),
+                "**[ 🔔 활동 공지입니다 ]**",
+                "## " + notice.getTitle());
+        if (activityName != null) {
+            message += "\n📚 " + activityName;
+        }
+        return new DiscordNoticeEvent(notice.getTeamId(), message, false, Set.of(), Set.copyOf(userIds));
     }
 
     private static <T> T requireNotNull(T value, String message) {
