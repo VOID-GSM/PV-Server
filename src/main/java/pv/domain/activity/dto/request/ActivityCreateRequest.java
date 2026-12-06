@@ -3,6 +3,7 @@ package pv.domain.activity.dto.request;
 import jakarta.validation.constraints.*;
 import pv.domain.activity.entity.ActivityType;
 import pv.domain.activity.entity.RecruitMode;
+import pv.domain.activity.entity.RepeatType;
 import pv.domain.activity.entity.TopicMode;
 import pv.domain.member.entity.Major;
 
@@ -20,7 +21,9 @@ public record ActivityCreateRequest(
         @NotNull @Min(1) @Max(200) Integer capacity,
         @NotNull LocalDate startDate,
         @NotNull LocalDate endDate,
-        DayOfWeek repeatDayOfWeek,
+        DayOfWeek repeatDayOfWeek,           // (기존) 매주 반복 요일 하나. repeatDaysOfWeek가 있으면 무시
+        RepeatType repeatType,               // 반복 종류 (없으면 매주)
+        @Size(max = 7) Set<DayOfWeek> repeatDaysOfWeek,  // 매주/격주 반복 요일 (여러 개)
         LocalTime repeatTime,
         @NotNull RecruitMode recruitMode,
         @NotNull TopicMode topicMode,
