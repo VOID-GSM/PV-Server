@@ -13,6 +13,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 @Entity
@@ -153,13 +154,13 @@ public class Activity {
     }
 
     // 매주/격주 반복 요일 (요일 순). 매일/매월은 빈 목록
-    public java.util.List<DayOfWeek> getRepeatDays() {
+    public List<DayOfWeek> getRepeatDays() {
         RepeatType type = getRepeatType();
         if (type != RepeatType.WEEKLY && type != RepeatType.BIWEEKLY) {
-            return java.util.List.of();
+            return List.of();
         }
         if (repeatDaysOfWeek.isEmpty()) {
-            return java.util.List.of(repeatDayOfWeek);
+            return List.of(repeatDayOfWeek);
         }
         return repeatDaysOfWeek.stream().sorted().toList();
     }

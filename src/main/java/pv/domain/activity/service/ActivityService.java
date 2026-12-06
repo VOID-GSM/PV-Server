@@ -29,7 +29,6 @@ import java.time.LocalDateTime;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
-import java.time.YearMonth;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
@@ -44,6 +43,9 @@ public class ActivityService {
 
     // 반복 회차를 자동 생성하는 최대 기간 (회차 폭증 방지)
     private static final long MAX_PERIOD_DAYS = 366;
+
+    // 한 활동에 생성할 수 있는 최대 회차 수 (매일 반복 등으로 회차·출석 행이 폭증하는 것 방지)
+    private static final int MAX_SESSIONS = 100;
 
     // 기본 주제 투표 오픈 일수
     private static final int DEFAULT_TOPIC_OPEN_DAYS = 3;
@@ -133,12 +135,19 @@ public class ActivityService {
                 ? request.startDate().getDayOfWeek()
                 : repeatDays.stream().min(Comparator.naturalOrder()).orElseThrow();
 
-        List<LocalDate> dates = sessionDates(
+        List<LocalDate> dates = RepeatSchedule.dates(
                 request.startDate(),
                 request.endDate(),
                 repeatType,
                 repeatDays
         );
+
+        if (dates.size() > MAX_SESSIONS) {
+            throw error(
+                    HttpStatus.BAD_REQUEST,
+                    "회차는 최대 " + MAX_SESSIONS + "개까지 만들 수 있습니다. 기간이나 반복 규칙을 조정해주세요."
+            );
+        }
 
         if (dates.isEmpty()) {
             throw error(
@@ -1272,58 +1281,16 @@ public class ActivityService {
     // 매주/격주만 요일을 쓴다. 매일/매월은 빈 집합
     private Set<DayOfWeek> resolveRepeatDays(RepeatType repeatType, ActivityCreateRequest request) {
         if (repeatType != RepeatType.WEEKLY && repeatType != RepeatType.BIWEEKLY) {
+            // 매일/매월에 요일을 보내면 의도와 다르게 무시되므로 알려준다.
+            if (request.repeatDaysOfWeek() != null && !request.repeatDaysOfWeek().isEmpty()) {
+                throw error(HttpStatus.BAD_REQUEST, "매일·매월 반복에는 반복 요일을 지정할 수 없습니다.");
+            }
             return Set.of();
         }
         if (request.repeatDaysOfWeek() != null && !request.repeatDaysOfWeek().isEmpty()) {
             return Set.copyOf(request.repeatDaysOfWeek());
         }
         return Set.of(request.repeatDayOfWeek() == null ? DayOfWeek.WEDNESDAY : request.repeatDayOfWeek());
-    }
-
-    // 활동 기간(시작일~종료일) 안에서 반복 규칙에 맞는 회차 날짜를 오름차순으로 만든다.
-    private List<LocalDate> sessionDates(
-            LocalDate start,
-            LocalDate end,
-            RepeatType repeatType,
-            Set<DayOfWeek> days
-    ) {
-        List<LocalDate> dates = new ArrayList<>();
-
-        switch (repeatType) {
-            case DAILY -> {
-                for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
-                    dates.add(d);
-                }
-            }
-            case WEEKLY, BIWEEKLY -> {
-                // 시작일이 있는 주(월요일 시작)를 기준으로 1주 또는 2주 간격
-                int intervalWeeks = repeatType == RepeatType.BIWEEKLY ? 2 : 1;
-                List<DayOfWeek> sortedDays = days.stream().sorted().toList();
-                for (LocalDate week = start.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
-                     !week.isAfter(end);
-                     week = week.plusWeeks(intervalWeeks)) {
-                    for (DayOfWeek day : sortedDays) {
-                        LocalDate d = week.with(TemporalAdjusters.nextOrSame(day));
-                        if (!d.isBefore(start) && !d.isAfter(end)) {
-                            dates.add(d);
-                        }
-                    }
-                }
-            }
-            case MONTHLY -> {
-                // 시작일과 같은 날짜, 그 날짜가 없는 달은 그 달 마지막 날
-                int dayOfMonth = start.getDayOfMonth();
-                for (YearMonth month = YearMonth.from(start); ; month = month.plusMonths(1)) {
-                    LocalDate d = month.atDay(Math.min(dayOfMonth, month.lengthOfMonth()));
-                    if (d.isAfter(end)) {
-                        break;
-                    }
-                    dates.add(d);
-                }
-            }
-        }
-
-        return dates;
     }
 
     // 인원수와 내 참여 여부는 각각 IN/group by 한 번으로 조회
