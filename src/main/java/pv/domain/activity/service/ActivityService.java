@@ -29,6 +29,7 @@ import java.time.LocalDateTime;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.YearMonth;
 import java.time.temporal.ChronoUnit;
 import java.time.temporal.TemporalAdjusters;
 import java.util.*;
@@ -125,14 +126,18 @@ public class ActivityService {
 
         validateGenerations(member, generationIds);
 
-        DayOfWeek day = request.repeatDayOfWeek() == null
-                ? DayOfWeek.WEDNESDAY
-                : request.repeatDayOfWeek();
+        // 반복 규칙: 종류가 없으면 매주. 매주/격주는 선택한 요일들(없으면 기존 단일 요일, 그것도 없으면 수요일)
+        RepeatType repeatType = request.repeatType() == null ? RepeatType.WEEKLY : request.repeatType();
+        Set<DayOfWeek> repeatDays = resolveRepeatDays(repeatType, request);
+        DayOfWeek day = repeatDays.isEmpty()
+                ? request.startDate().getDayOfWeek()
+                : repeatDays.stream().min(Comparator.naturalOrder()).orElseThrow();
 
         List<LocalDate> dates = sessionDates(
                 request.startDate(),
                 request.endDate(),
-                day
+                repeatType,
+                repeatDays
         );
 
         if (dates.isEmpty()) {
@@ -154,6 +159,8 @@ public class ActivityService {
                         request.capacity(),
                         request.startDate(),
                         request.endDate(),
+                        repeatType,
+                        repeatDays,
                         day,
                         request.repeatTime(),
                         request.recruitMode(),
@@ -1262,21 +1269,58 @@ public class ActivityService {
         }
     }
 
+    // 매주/격주만 요일을 쓴다. 매일/매월은 빈 집합
+    private Set<DayOfWeek> resolveRepeatDays(RepeatType repeatType, ActivityCreateRequest request) {
+        if (repeatType != RepeatType.WEEKLY && repeatType != RepeatType.BIWEEKLY) {
+            return Set.of();
+        }
+        if (request.repeatDaysOfWeek() != null && !request.repeatDaysOfWeek().isEmpty()) {
+            return Set.copyOf(request.repeatDaysOfWeek());
+        }
+        return Set.of(request.repeatDayOfWeek() == null ? DayOfWeek.WEDNESDAY : request.repeatDayOfWeek());
+    }
+
+    // 활동 기간(시작일~종료일) 안에서 반복 규칙에 맞는 회차 날짜를 오름차순으로 만든다.
     private List<LocalDate> sessionDates(
             LocalDate start,
             LocalDate end,
-            DayOfWeek day
+            RepeatType repeatType,
+            Set<DayOfWeek> days
     ) {
         List<LocalDate> dates = new ArrayList<>();
 
-        for (
-                LocalDate d = start.with(
-                        TemporalAdjusters.nextOrSame(day)
-                );
-                !d.isAfter(end);
-                d = d.plusWeeks(1)
-        ) {
-            dates.add(d);
+        switch (repeatType) {
+            case DAILY -> {
+                for (LocalDate d = start; !d.isAfter(end); d = d.plusDays(1)) {
+                    dates.add(d);
+                }
+            }
+            case WEEKLY, BIWEEKLY -> {
+                // 시작일이 있는 주(월요일 시작)를 기준으로 1주 또는 2주 간격
+                int intervalWeeks = repeatType == RepeatType.BIWEEKLY ? 2 : 1;
+                List<DayOfWeek> sortedDays = days.stream().sorted().toList();
+                for (LocalDate week = start.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY));
+                     !week.isAfter(end);
+                     week = week.plusWeeks(intervalWeeks)) {
+                    for (DayOfWeek day : sortedDays) {
+                        LocalDate d = week.with(TemporalAdjusters.nextOrSame(day));
+                        if (!d.isBefore(start) && !d.isAfter(end)) {
+                            dates.add(d);
+                        }
+                    }
+                }
+            }
+            case MONTHLY -> {
+                // 시작일과 같은 날짜, 그 날짜가 없는 달은 그 달 마지막 날
+                int dayOfMonth = start.getDayOfMonth();
+                for (YearMonth month = YearMonth.from(start); ; month = month.plusMonths(1)) {
+                    LocalDate d = month.atDay(Math.min(dayOfMonth, month.lengthOfMonth()));
+                    if (d.isAfter(end)) {
+                        break;
+                    }
+                    dates.add(d);
+                }
+            }
         }
 
         return dates;

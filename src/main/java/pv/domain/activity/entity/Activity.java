@@ -65,9 +65,23 @@ public class Activity {
     private LocalDate endDate;
 
     // 반복 규칙: 매주 repeatDayOfWeek 요일, repeatTime 시각 (기본 수요일)
+    // 매주/격주에서 요일을 여러 개 고르면 대표 요일(가장 앞 요일)이 들어간다. 매일/매월은 시작일의 요일.
     @Enumerated(EnumType.STRING)
     @Column(nullable = false)
     private DayOfWeek repeatDayOfWeek;
+
+    // 반복 종류. 이 컬럼이 생기기 전에 만든 활동은 null → 매주로 본다.
+    @Enumerated(EnumType.STRING)
+    @Column(name = "repeat_type", length = 20)
+    private RepeatType repeatType;
+
+    // 매주/격주 반복 요일 (여러 개). 비어 있으면 repeatDayOfWeek 하나로 본다.
+    @ElementCollection
+    @CollectionTable(name = "activity_repeat_days", joinColumns = @JoinColumn(name = "activity_id"))
+    @Enumerated(EnumType.STRING)
+    @Column(name = "day_of_week", length = 10)
+    @BatchSize(size = 100)
+    private Set<DayOfWeek> repeatDaysOfWeek = new HashSet<>();
 
     private LocalTime repeatTime;
 
@@ -93,7 +107,9 @@ public class Activity {
 
     public Activity(Long teamId, Long creatorId, ActivityType type, String name, String description,
                     Set<Major> targetMajors, Set<Long> targetGenerationIds, int capacity,
-                    LocalDate startDate, LocalDate endDate, DayOfWeek repeatDayOfWeek, LocalTime repeatTime,
+                    LocalDate startDate, LocalDate endDate,
+                    RepeatType repeatType, Set<DayOfWeek> repeatDaysOfWeek,
+                    DayOfWeek repeatDayOfWeek, LocalTime repeatTime,
                     RecruitMode recruitMode, TopicMode topicMode, int topicOpenDaysBefore) {
         this.teamId = teamId;
         this.creatorId = creatorId;
@@ -105,6 +121,8 @@ public class Activity {
         this.capacity = capacity;
         this.startDate = startDate;
         this.endDate = endDate;
+        this.repeatType = repeatType;
+        if (repeatDaysOfWeek != null) this.repeatDaysOfWeek.addAll(repeatDaysOfWeek);
         this.repeatDayOfWeek = repeatDayOfWeek;
         this.repeatTime = repeatTime;
         this.recruitMode = recruitMode;
@@ -127,6 +145,23 @@ public class Activity {
             this.targetGenerationIds.addAll(targetGenerationIds);
         }
         if (capacity != null) this.capacity = capacity;
+    }
+
+    // 반복 종류 (예전 활동은 매주)
+    public RepeatType getRepeatType() {
+        return repeatType == null ? RepeatType.WEEKLY : repeatType;
+    }
+
+    // 매주/격주 반복 요일 (요일 순). 매일/매월은 빈 목록
+    public java.util.List<DayOfWeek> getRepeatDays() {
+        RepeatType type = getRepeatType();
+        if (type != RepeatType.WEEKLY && type != RepeatType.BIWEEKLY) {
+            return java.util.List.of();
+        }
+        if (repeatDaysOfWeek.isEmpty()) {
+            return java.util.List.of(repeatDayOfWeek);
+        }
+        return repeatDaysOfWeek.stream().sorted().toList();
     }
 
     public void changeStatus(ActivityStatus status) {
