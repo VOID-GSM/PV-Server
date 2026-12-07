@@ -221,10 +221,7 @@ public class ActivityService {
             eventPublisher.publishEvent(
                     new DiscordNoticeEvent(
                             activity.getTeamId(),
-                            DiscordMessageFormatter.compose(
-                                    DiscordMessageFormatter.roleMentions(roleIds),
-                                    "새 활동이 생성되었어요",
-                                    DiscordMessageFormatter.quote(activity.getName())),
+                            activityCreatedMessage(activity, roleIds),
                             false, Set.copyOf(roleIds), Set.of()
                     )
             );
@@ -1276,6 +1273,65 @@ public class ActivityService {
                     "활동 기간은 최대 1년까지 설정할 수 있습니다."
             );
         }
+    }
+
+    // ===== 디스코드 활동 개설 메시지 =====
+
+    // 디스코드에 넣을 설명 최대 길이 (메시지 2000자 제한 대비)
+    private static final int DISCORD_DESCRIPTION_MAX = 300;
+
+    // @역할
+    // **[ 📢 새 활동이 개설되었습니다! ]**
+    // ## 활동명
+    // > 설명 (없으면 생략, 길면 300자까지)
+    //
+    // 📅 격주 화·목 19:00 · 3/2 ~ 6/30
+    // 👥 모집 6명 · 선착순
+    private String activityCreatedMessage(Activity activity, List<String> roleIds) {
+        String header = DiscordMessageFormatter.compose(
+                DiscordMessageFormatter.roleMentions(roleIds),
+                "**[ 📢 새 활동이 개설되었습니다! ]**",
+                "## " + activity.getName());
+
+        String description = activity.getDescription() == null ? "" : activity.getDescription().strip();
+        // 이모지가 반으로 잘리지 않도록 글자(코드포인트) 기준으로 자른다.
+        if (description.codePointCount(0, description.length()) > DISCORD_DESCRIPTION_MAX) {
+            int end = description.offsetByCodePoints(0, DISCORD_DESCRIPTION_MAX);
+            description = description.substring(0, end) + "…";
+        }
+        String quoted = DiscordMessageFormatter.quote(description);
+
+        String info = "📅 " + scheduleText(activity) + "\n"
+                + "👥 모집 " + activity.getCapacity() + "명 · " + activity.getRecruitMode().getLabel();
+
+        return quoted.isEmpty()
+                ? header + "\n\n" + info
+                : header + "\n" + quoted + "\n\n" + info;
+    }
+
+    // 예: "격주 화·목 19:00 · 3/2 ~ 6/30", "매월 15일 · 26.12/15 ~ 27.6/15"
+    private static String scheduleText(Activity activity) {
+        RepeatType type = activity.getRepeatType();
+        StringBuilder sb = new StringBuilder(type.getLabel());
+
+        if (type == RepeatType.WEEKLY || type == RepeatType.BIWEEKLY) {
+            sb.append(' ').append(activity.getRepeatDays().stream()
+                    .map(d -> d.getDisplayName(java.time.format.TextStyle.SHORT, Locale.KOREAN))
+                    .collect(Collectors.joining("·")));
+        } else if (type == RepeatType.MONTHLY) {
+            sb.append(' ').append(activity.getStartDate().getDayOfMonth()).append('일');
+        }
+
+        if (activity.getRepeatTime() != null) {
+            sb.append(' ').append(activity.getRepeatTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
+        }
+
+        // 시작과 종료의 연도가 다르면 연도를 붙인다. 예: 26.3/1 ~ 27.3/1
+        boolean sameYear = activity.getStartDate().getYear() == activity.getEndDate().getYear();
+        java.time.format.DateTimeFormatter md = java.time.format.DateTimeFormatter.ofPattern(sameYear ? "M/d" : "yy.M/d");
+        sb.append(" · ").append(activity.getStartDate().format(md))
+                .append(" ~ ").append(activity.getEndDate().format(md));
+        return sb.toString();
     }
 
     // 매주/격주만 요일을 쓴다. 매일/매월은 빈 집합
