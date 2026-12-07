@@ -1285,7 +1285,7 @@ public class ActivityService {
     // ## 활동명
     // > 설명 (없으면 생략, 길면 300자까지)
     //
-    // 📅 격주 화·목 19:00 · 12/1 ~ 1/10
+    // 📅 격주 화·목 19:00 · 3/2 ~ 6/30
     // 👥 모집 6명 · 선착순
     private String activityCreatedMessage(Activity activity, List<String> roleIds) {
         String header = DiscordMessageFormatter.compose(
@@ -1294,8 +1294,10 @@ public class ActivityService {
                 "## " + activity.getName());
 
         String description = activity.getDescription() == null ? "" : activity.getDescription().strip();
-        if (description.length() > DISCORD_DESCRIPTION_MAX) {
-            description = description.substring(0, DISCORD_DESCRIPTION_MAX) + "…";
+        // 이모지가 반으로 잘리지 않도록 글자(코드포인트) 기준으로 자른다.
+        if (description.codePointCount(0, description.length()) > DISCORD_DESCRIPTION_MAX) {
+            int end = description.offsetByCodePoints(0, DISCORD_DESCRIPTION_MAX);
+            description = description.substring(0, end) + "…";
         }
         String quoted = DiscordMessageFormatter.quote(description);
 
@@ -1307,7 +1309,7 @@ public class ActivityService {
                 : header + "\n" + quoted + "\n\n" + info;
     }
 
-    // 예: "격주 화·목 19:00 · 12/1 ~ 1/10", "매월 15일 · 1/15 ~ 6/15"
+    // 예: "격주 화·목 19:00 · 3/2 ~ 6/30", "매월 15일 · 26.12/15 ~ 27.6/15"
     private static String scheduleText(Activity activity) {
         RepeatType type = activity.getRepeatType();
         StringBuilder sb = new StringBuilder(type.getLabel());
@@ -1324,7 +1326,9 @@ public class ActivityService {
             sb.append(' ').append(activity.getRepeatTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
         }
 
-        java.time.format.DateTimeFormatter md = java.time.format.DateTimeFormatter.ofPattern("M/d");
+        // 시작과 종료의 연도가 다르면 연도를 붙인다. 예: 26.3/1 ~ 27.3/1
+        boolean sameYear = activity.getStartDate().getYear() == activity.getEndDate().getYear();
+        java.time.format.DateTimeFormatter md = java.time.format.DateTimeFormatter.ofPattern(sameYear ? "M/d" : "yy.M/d");
         sb.append(" · ").append(activity.getStartDate().format(md))
                 .append(" ~ ").append(activity.getEndDate().format(md));
         return sb.toString();
