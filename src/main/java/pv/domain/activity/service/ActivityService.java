@@ -66,6 +66,10 @@ public class ActivityService {
     private final ApplicationEventPublisher eventPublisher;
     private final DiscordSettingService discordSettingService;
 
+    // 디스코드 '신청하기' 링크에 쓰는 프론트 주소. 비어 있으면 링크를 붙이지 않는다.
+    @Value("${app.front-url:}")
+    private String frontUrl;
+
     // ===== 활동 =====
 
     // 필터는 팀 활동 수가 적다는 가정으로 메모리에서 처리
@@ -1281,10 +1285,6 @@ public class ActivityService {
     // 디스코드에 넣을 설명 최대 길이 (메시지 2000자 제한 대비)
     private static final int DISCORD_DESCRIPTION_MAX = 300;
 
-    // '신청하러 가기' 링크에 쓰는 프론트 주소. 비어 있으면 링크를 붙이지 않는다.
-    @Value("${app.front-url:}")
-    private String frontUrl;
-
     // @역할
     // **[ 📢 새 활동이 개설되었습니다! ]**
     // ## 활동명
@@ -1293,7 +1293,7 @@ public class ActivityService {
     // 📅 격주 화·목 19:00 · 3/2 ~ 6/30
     // 👥 모집 6명 · 선착순
     //
-    // [👉 신청하러 가기](프론트주소/activity/{id}?apply=true)
+    // [신청하기](<프론트주소/activity/{id}?apply=true>)  (<>: 링크 미리보기 카드 안 붙게)
     private String activityCreatedMessage(Activity activity, List<String> roleIds) {
         String header = DiscordMessageFormatter.compose(
                 DiscordMessageFormatter.roleMentions(roleIds),
@@ -1313,7 +1313,7 @@ public class ActivityService {
 
         if (frontUrl != null && !frontUrl.isBlank()) {
             String base = frontUrl.endsWith("/") ? frontUrl.substring(0, frontUrl.length() - 1) : frontUrl;
-            info += "\n\n[신청하기](" + base + "/activity/" + activity.getId() + "?apply=true)";
+            info += "\n\n[신청하기](<" + base + "/activity/" + activity.getId() + "?apply=true>)";
         }
 
         return quoted.isEmpty()
