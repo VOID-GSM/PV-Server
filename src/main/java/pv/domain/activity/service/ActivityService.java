@@ -1,6 +1,7 @@
 package pv.domain.activity.service;
 
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import pv.domain.notification.event.DiscordNoticeEvent;
 import pv.domain.notification.message.DiscordMessageFormatter;
@@ -64,6 +65,10 @@ public class ActivityService {
     private final AttendanceService attendanceService; // [출석]
     private final ApplicationEventPublisher eventPublisher;
     private final DiscordSettingService discordSettingService;
+
+    // 디스코드 '신청하기' 링크에 쓰는 프론트 주소. 비어 있으면 링크를 붙이지 않는다.
+    @Value("${app.front-url:}")
+    private String frontUrl;
 
     // ===== 활동 =====
 
@@ -1287,6 +1292,8 @@ public class ActivityService {
     //
     // 📅 격주 화·목 19:00 · 3/2 ~ 6/30
     // 👥 모집 6명 · 선착순
+    //
+    // [신청하기](<프론트주소/activity/{id}?apply=true>)  (<>: 링크 미리보기 카드 안 붙게)
     private String activityCreatedMessage(Activity activity, List<String> roleIds) {
         String header = DiscordMessageFormatter.compose(
                 DiscordMessageFormatter.roleMentions(roleIds),
@@ -1303,6 +1310,11 @@ public class ActivityService {
 
         String info = "📅 " + scheduleText(activity) + "\n"
                 + "👥 모집 " + activity.getCapacity() + "명 · " + activity.getRecruitMode().getLabel();
+
+        if (frontUrl != null && !frontUrl.isBlank()) {
+            String base = frontUrl.endsWith("/") ? frontUrl.substring(0, frontUrl.length() - 1) : frontUrl;
+            info += "\n\n[신청하기](<" + base + "/activity/" + activity.getId() + "?apply=true>)";
+        }
 
         return quoted.isEmpty()
                 ? header + "\n\n" + info
