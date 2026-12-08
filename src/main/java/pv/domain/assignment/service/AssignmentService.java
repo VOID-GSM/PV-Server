@@ -23,7 +23,9 @@ import pv.domain.member.repository.GenerationRepository;
 import pv.domain.member.repository.MemberRepository;
 import pv.domain.notification.entity.NotificationType;
 import pv.domain.notification.event.DiscordNoticeEvent;
+import pv.domain.notification.message.DiscordEmbed;
 import pv.domain.notification.message.DiscordMessageFormatter;
+import pv.domain.notification.message.FrontLinks;
 import pv.domain.notification.service.NotificationService;
 import pv.domain.skills.entity.Skill;
 import pv.domain.skills.repository.SkillRepository;
@@ -56,6 +58,7 @@ public class AssignmentService {
     private final Clock clock;
     private final NotificationService notificationService;
     private final ApplicationEventPublisher eventPublisher;
+    private final FrontLinks frontLinks;
 
     // 같은 과제에 대한 미제출 알림 최소 간격 (알림 연타 방지)
     private static final Duration REMIND_INTERVAL = Duration.ofHours(1);
@@ -388,11 +391,9 @@ public class AssignmentService {
             if (!discordIds.isEmpty()) {
                 eventPublisher.publishEvent(new DiscordNoticeEvent(
                         a.getTeamId(),
-                        DiscordMessageFormatter.compose(
-                                DiscordMessageFormatter.userMentions(discordIds),
-                                a.getTitle() + " 과제를 완료해주세요",
-                                ""),
-                        false, Set.of(), Set.copyOf(discordIds)
+                        DiscordMessageFormatter.userMentions(discordIds),
+                        false, Set.of(), Set.copyOf(discordIds),
+                        assignmentRemindEmbed(a, now)
                 ));
             }
         }
@@ -439,5 +440,47 @@ public class AssignmentService {
         }
 
         return member;
+    }
+
+    // 과제 미제출 재알림 카드
+    // ┃ 📝 아직 제출하지 않은 과제가 있어요
+    // ┃ 과제 제목                     ← 누르면 과제 화면으로 이동
+    // ┃ 마감 전에 꼭 제출해주세요!
+    // ┃ 📝 제출하러 가기
+    // ┃ ⏰ 마감
+    // ┃ 12/10 (수) 23:59 · D-2
+    // ┃ Project VOID · 오늘 오후 6:30
+    private DiscordEmbed assignmentRemindEmbed(Assignment a, LocalDateTime now) {
+        List<DiscordEmbed.Field> fields = new ArrayList<>();
+        if (a.getDeadline() != null) {
+            fields.add(new DiscordEmbed.Field("⏰ 마감", deadlineText(a.getDeadline(), now), true));
+        }
+        // 과제는 상세 페이지가 없어서 과제 화면으로 보낸다. (제출은 '내 제출물' 탭)
+        String assignmentsUrl = frontLinks.assignments();
+        String description = "마감 전에 꼭 제출해주세요!";
+        if (assignmentsUrl != null) {
+            description += "\n\n**[📝 제출하러 가기](" + assignmentsUrl + ")**";
+        }
+
+        return DiscordEmbed.builder()
+                .author("📝 아직 제출하지 않은 과제가 있어요")
+                .title(a.getTitle())
+                .url(assignmentsUrl)
+                .description(description)
+                .color(DiscordEmbed.COLOR_ASSIGNMENT)
+                .fields(fields)
+                .footer(DiscordEmbed.SERVICE_NAME)
+                .timestamp(java.time.Instant.now(clock))
+                .build();
+    }
+
+    // 예: "12/10 (수) 23:59 · D-2", 오늘이면 D-Day, 지났으면 "마감 지남"
+    private static String deadlineText(LocalDateTime deadline, LocalDateTime now) {
+        String date = deadline.format(java.time.format.DateTimeFormatter.ofPattern("M/d (E) HH:mm", java.util.Locale.KOREAN));
+        if (deadline.isBefore(now)) {
+            return date + " · 마감 지남";
+        }
+        long days = java.time.temporal.ChronoUnit.DAYS.between(now.toLocalDate(), deadline.toLocalDate());
+        return date + " · " + (days == 0 ? "D-Day" : "D-" + days);
     }
 }
