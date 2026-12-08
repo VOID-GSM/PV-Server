@@ -1313,7 +1313,7 @@ public class ActivityService {
 
         if (frontUrl != null && !frontUrl.isBlank()) {
             String base = frontUrl.endsWith("/") ? frontUrl.substring(0, frontUrl.length() - 1) : frontUrl;
-            info += "\n\n[👉 신청하러 가기](" + base + "/activity/" + activity.getId() + "?apply=true)";
+            info += "\n\n[신청하기](" + base + "/activity/" + activity.getId() + "?apply=true)";
         }
 
         return quoted.isEmpty()
