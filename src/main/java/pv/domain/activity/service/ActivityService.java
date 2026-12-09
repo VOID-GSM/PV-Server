@@ -1,10 +1,11 @@
 package pv.domain.activity.service;
 
 import lombok.RequiredArgsConstructor;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import pv.domain.notification.event.DiscordNoticeEvent;
+import pv.domain.notification.message.DiscordEmbed;
 import pv.domain.notification.message.DiscordMessageFormatter;
+import pv.domain.notification.message.FrontLinks;
 import pv.domain.notification.service.DiscordSettingService;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -65,10 +66,7 @@ public class ActivityService {
     private final AttendanceService attendanceService; // [출석]
     private final ApplicationEventPublisher eventPublisher;
     private final DiscordSettingService discordSettingService;
-
-    // 디스코드 '신청하기' 링크에 쓰는 프론트 주소. 비어 있으면 링크를 붙이지 않는다.
-    @Value("${app.front-url:}")
-    private String frontUrl;
+    private final FrontLinks frontLinks;
 
     // ===== 활동 =====
 
@@ -226,8 +224,9 @@ public class ActivityService {
             eventPublisher.publishEvent(
                     new DiscordNoticeEvent(
                             activity.getTeamId(),
-                            activityCreatedMessage(activity, roleIds),
-                            false, Set.copyOf(roleIds), Set.of()
+                            DiscordMessageFormatter.roleMentions(roleIds),
+                            false, Set.copyOf(roleIds), Set.of(),
+                            activityCreatedEmbed(activity)
                     )
             );
         }
@@ -1280,70 +1279,74 @@ public class ActivityService {
         }
     }
 
-    // ===== 디스코드 활동 개설 메시지 =====
+    // ===== 디스코드 활동 개설 카드 =====
 
-    // 디스코드에 넣을 설명 최대 길이 (메시지 2000자 제한 대비)
+    // 카드에 넣을 설명 최대 길이
     private static final int DISCORD_DESCRIPTION_MAX = 300;
 
-    // @역할
-    // **[ 📢 새 활동이 개설되었습니다! ]**
-    // ## 활동명
-    // > 설명 (없으면 생략, 길면 300자까지)
-    //
-    // 📅 격주 화·목 19:00 · 3/2 ~ 6/30
-    // 👥 모집 6명 · 선착순
-    //
-    // [신청하기](<프론트주소/activity/{id}?apply=true>)  (<>: 링크 미리보기 카드 안 붙게)
-    private String activityCreatedMessage(Activity activity, List<String> roleIds) {
-        String header = DiscordMessageFormatter.compose(
-                DiscordMessageFormatter.roleMentions(roleIds),
-                "**[ 📢 새 활동이 개설되었습니다! ]**",
-                "## " + activity.getName());
+    // 멘션(@역할)은 카드 위 글로, 나머지는 카드로 보낸다.
+    // ┃ 📚 새 활동이 열렸어요 · 스터디
+    // ┃ 스프링 스터디                 ← 누르면 신청 페이지로 이동
+    // ┃ 설명 (300자까지)
+    // ┃ 👉 신청하러 가기
+    // ┃ 🔁 반복        ⏰ 시간    🗓️ 기간
+    // ┃ 격주 화·목    19:00     3/2 ~ 6/30
+    // ┃ 👥 모집
+    // ┃ 6명 · 선착순
+    // ┃ Project VOID · 오늘 오후 6:30
+    private DiscordEmbed activityCreatedEmbed(Activity activity) {
+        String applyUrl = frontLinks.activityApply(activity.getId());
 
-        String description = activity.getDescription() == null ? "" : activity.getDescription().strip();
-        // 이모지가 반으로 잘리지 않도록 글자(코드포인트) 기준으로 자른다.
-        if (description.codePointCount(0, description.length()) > DISCORD_DESCRIPTION_MAX) {
-            int end = description.offsetByCodePoints(0, DISCORD_DESCRIPTION_MAX);
-            description = description.substring(0, end) + "…";
-        }
-        String quoted = DiscordMessageFormatter.quote(description);
-
-        String info = "📅 " + scheduleText(activity) + "\n"
-                + "👥 모집 " + activity.getCapacity() + "명 · " + activity.getRecruitMode().getLabel();
-
-        if (frontUrl != null && !frontUrl.isBlank()) {
-            String base = frontUrl.endsWith("/") ? frontUrl.substring(0, frontUrl.length() - 1) : frontUrl;
-            info += "\n\n[신청하기](<" + base + "/activity/" + activity.getId() + "?apply=true>)";
+        String description = DiscordEmbed.truncate(
+                activity.getDescription() == null ? "" : activity.getDescription().strip(),
+                DISCORD_DESCRIPTION_MAX);
+        if (applyUrl != null) {
+            String link = "**[👉 신청하러 가기](" + applyUrl + ")**";
+            description = description.isEmpty() ? link : description + "\n\n" + link;
         }
 
-        return quoted.isEmpty()
-                ? header + "\n\n" + info
-                : header + "\n" + quoted + "\n\n" + info;
+        List<DiscordEmbed.Field> fields = new ArrayList<>();
+        fields.add(new DiscordEmbed.Field("🔁 반복", repeatText(activity), true));
+        if (activity.getRepeatTime() != null) {
+            fields.add(new DiscordEmbed.Field(
+                    "⏰ 시간", activity.getRepeatTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")), true));
+        }
+        fields.add(new DiscordEmbed.Field("🗓️ 기간", periodText(activity), true));
+        fields.add(new DiscordEmbed.Field(
+                "👥 모집", activity.getCapacity() + "명 · " + activity.getRecruitMode().getLabel(), true));
+
+        String typeLabel = activity.getType() == null ? "" : " · " + activity.getType().getLabel();
+        return DiscordEmbed.builder()
+                .author("📚 새 활동이 열렸어요" + typeLabel)
+                .title(activity.getName())
+                .url(applyUrl)
+                .description(description)
+                .color(DiscordEmbed.COLOR_ACTIVITY)
+                .fields(fields)
+                .footer(DiscordEmbed.SERVICE_NAME)
+                .timestamp(java.time.Instant.now(clock))
+                .build();
     }
 
-    // 예: "격주 화·목 19:00 · 3/2 ~ 6/30", "매월 15일 · 26.12/15 ~ 27.6/15"
-    private static String scheduleText(Activity activity) {
+    // 예: "격주 화·목", "매월 15일", "매일"
+    private static String repeatText(Activity activity) {
         RepeatType type = activity.getRepeatType();
-        StringBuilder sb = new StringBuilder(type.getLabel());
-
         if (type == RepeatType.WEEKLY || type == RepeatType.BIWEEKLY) {
-            sb.append(' ').append(activity.getRepeatDays().stream()
+            return type.getLabel() + " " + activity.getRepeatDays().stream()
                     .map(d -> d.getDisplayName(java.time.format.TextStyle.SHORT, Locale.KOREAN))
-                    .collect(Collectors.joining("·")));
-        } else if (type == RepeatType.MONTHLY) {
-            sb.append(' ').append(activity.getStartDate().getDayOfMonth()).append('일');
+                    .collect(Collectors.joining("·"));
         }
-
-        if (activity.getRepeatTime() != null) {
-            sb.append(' ').append(activity.getRepeatTime().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")));
+        if (type == RepeatType.MONTHLY) {
+            return type.getLabel() + " " + activity.getStartDate().getDayOfMonth() + "일";
         }
+        return type.getLabel();
+    }
 
-        // 시작과 종료의 연도가 다르면 연도를 붙인다. 예: 26.3/1 ~ 27.3/1
+    // 시작과 종료의 연도가 다르면 연도를 붙인다. 예: 3/2 ~ 6/30, 26.3/1 ~ 27.3/1
+    private static String periodText(Activity activity) {
         boolean sameYear = activity.getStartDate().getYear() == activity.getEndDate().getYear();
         java.time.format.DateTimeFormatter md = java.time.format.DateTimeFormatter.ofPattern(sameYear ? "M/d" : "yy.M/d");
-        sb.append(" · ").append(activity.getStartDate().format(md))
-                .append(" ~ ").append(activity.getEndDate().format(md));
-        return sb.toString();
+        return activity.getStartDate().format(md) + " ~ " + activity.getEndDate().format(md);
     }
 
     // 매주/격주만 요일을 쓴다. 매일/매월은 빈 집합

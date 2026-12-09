@@ -20,6 +20,7 @@ public class DiscordNoticeListener {
     public void on(DiscordNoticeEvent event) {
         discordSettingService.findWebhookUrl(event.teamId())
                 .ifPresent(url -> client.send(
-                        url, event.message(), event.mentionEveryone(), event.roleIds(), event.userIds()));
+                        url, event.message(), event.mentionEveryone(), event.roleIds(), event.userIds(),
+                        event.embed()));
     }
 }

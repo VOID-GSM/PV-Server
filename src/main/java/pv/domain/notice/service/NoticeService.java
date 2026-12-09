@@ -2,7 +2,9 @@ package pv.domain.notice.service;
 
 import org.springframework.context.ApplicationEventPublisher;
 import pv.domain.notification.event.DiscordNoticeEvent;
+import pv.domain.notification.message.DiscordEmbed;
 import pv.domain.notification.message.DiscordMessageFormatter;
+import pv.domain.notification.message.FrontLinks;
 import pv.domain.notification.service.DiscordSettingService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.PageRequest;
@@ -34,6 +36,7 @@ import pv.domain.files.service.FileReferences;
 import pv.domain.files.service.FileService;
 
 import java.time.Clock;
+import java.time.Instant;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.LinkedHashSet;
@@ -65,6 +68,7 @@ public class NoticeService {
     private final NotificationService notificationService;
     private final ApplicationEventPublisher eventPublisher;
     private final DiscordSettingService discordSettingService;
+    private final FrontLinks frontLinks;
     private final FileService fileService;
 
     // ===== 목록 / 상세 =====
@@ -378,52 +382,43 @@ public class NoticeService {
     // ===== 디스코드 =====
 
     // '디스코드 웹훅'을 선택한 공지만 보낸다. 보드 범위는 보내지 않는다.
-    // 디스코드 채널은 팀 전체가 볼 수 있으므로 본문은 팀 전체 공지만 보내고, 나머지는 제목만 보낸다.
-    // - 팀 전체: @everyone / 제목 / > 본문(파일 참조는 [첨부파일])
-    // - 기수·전공: 기수/전공 역할 멘션 / 제목
-    // - 활동: 대상 참여자 멘션 (재알림은 안 읽은 사람만) / 제목
-    // 재알림은 제목 앞에 [재알림]을 붙인다.
+    // 멘션은 카드 위 글로, 나머지는 카드로 보낸다.
+    // 디스코드 채널은 팀 전체가 볼 수 있으므로 기수·전공 공지는 본문 없이 제목만 보낸다.
+    // - 팀 전체: @everyone / 공지 카드(제목 + 본문)
+    // - 기수·전공: 역할 멘션 / 공지 카드(제목만)
+    // - 활동: 참여자 멘션 / 활동 공지 카드(제목 + 활동명 + 본문)
     private void sendDiscord(Notice notice, List<Long> memberIds, boolean remind) {
         if (!notice.isDiscordEnabled() || notice.getScope() == NoticeScope.BOARD) {
             return;
         }
 
-        String headline = remind ? "[재알림] " + notice.getTitle() : notice.getTitle();
+        String writer = memberRepository.findNameById(notice.getAuthorId()).orElse(null);
+        String body = DiscordMessageFormatter.replaceFileReferences(notice.getContent()).strip();
 
         DiscordNoticeEvent event = switch (notice.getScope()) {
-            // @everyone
-            // **[ 📢 전체 공지 ]**
-            // ## 제목 (재알림이면 [재알림] 제목)
-            // > 본문
             case ALL -> new DiscordNoticeEvent(
                     notice.getTeamId(),
-                    DiscordMessageFormatter.compose(
-                            DiscordMessageFormatter.EVERYONE + "\n**[ 📢 전체 공지 ]**",
-                            "## " + headline,
-                            DiscordMessageFormatter.quote(
-                                    DiscordMessageFormatter.replaceFileReferences(notice.getContent()))),
-                    true, Set.of(), Set.of());
+                    DiscordMessageFormatter.EVERYONE,
+                    true, Set.of(), Set.of(),
+                    noticeEmbed(notice, remind, writer, body));
             case TARGET -> {
                 List<String> roleIds = discordSettingService.findRoleIds(
                         notice.getTeamId(), notice.getTargetGenerationIds(), notice.getTargetMajors());
                 yield new DiscordNoticeEvent(
                         notice.getTeamId(),
-                        DiscordMessageFormatter.compose(
-                                DiscordMessageFormatter.roleMentions(roleIds), headline, ""),
-                        false, Set.copyOf(roleIds), Set.of());
+                        DiscordMessageFormatter.roleMentions(roleIds),
+                        false, Set.copyOf(roleIds), Set.of(),
+                        noticeEmbed(notice, remind, writer, ""));
             }
+            // 처음 올릴 때는 공지 대상자, 재알림 때는 지금 활동에 참여 중인 팀원 전원을 태그한다.
             case ACTIVITY -> {
-                if (remind) {
-                    yield activityRemindEvent(notice);
-                }
-                List<String> userIds = memberIds.isEmpty()
-                        ? List.of()
-                        : memberRepository.findDiscordIds(memberIds);
+                List<Long> targetIds = remind ? activityParticipantIds(notice) : memberIds;
+                List<String> userIds = targetIds.isEmpty() ? List.of() : memberRepository.findDiscordIds(targetIds);
                 yield new DiscordNoticeEvent(
                         notice.getTeamId(),
-                        DiscordMessageFormatter.compose(
-                                DiscordMessageFormatter.userMentions(userIds), headline, ""),
-                        false, Set.of(), Set.copyOf(userIds));
+                        DiscordMessageFormatter.userMentions(userIds),
+                        false, Set.of(), Set.copyOf(userIds),
+                        activityNoticeEmbed(notice, remind, writer, body));
             }
             case BOARD -> throw new IllegalStateException("보드 공지는 디스코드로 보내지 않습니다.");
         };
@@ -431,32 +426,70 @@ public class NoticeService {
         eventPublisher.publishEvent(event);
     }
 
-    // 활동 공지 재알림: 안 읽은 사람이 아니라 지금 그 활동에 참여 중인 팀원 전원을 태그한다. (작성자 제외)
-    // @참여자들
-    // **[ 🔔 활동 공지입니다 ]**
-    // ## 공지 제목
-    // 📚 활동명
-    private DiscordNoticeEvent activityRemindEvent(Notice notice) {
-        List<Long> participantIds = activityMemberRepository.findMemberIdsByActivityId(notice.getActivityId());
-        List<Long> memberIds = participantIds.isEmpty()
-                ? List.of()
-                : memberRepository.findJoinedIds(notice.getTeamId(), participantIds).stream()
-                        .filter(id -> !id.equals(notice.getAuthorId()))
-                        .toList();
-        List<String> userIds = memberIds.isEmpty() ? List.of() : memberRepository.findDiscordIds(memberIds);
+    // 카드에 넣을 본문 최대 길이
+    private static final int DISCORD_NOTICE_BODY_MAX = 1000;
+    private static final int DISCORD_ACTIVITY_NOTICE_BODY_MAX = 300;
 
+    // 전체 / 기수·전공 공지
+    // ┃ 📢 공지가 올라왔어요
+    // ┃ 제목 (재알림이면 [재알림] 제목)
+    // ┃ 본문 (1000자까지, 기수·전공 공지는 생략)
+    // ┃ ✍️ 작성자 · Project VOID · 오늘 오후 6:30
+    private DiscordEmbed noticeEmbed(Notice notice, boolean remind, String writer, String body) {
+        return DiscordEmbed.builder()
+                .author("📢 공지가 올라왔어요")
+                .title(remind ? "[재알림] " + notice.getTitle() : notice.getTitle())
+                .description(DiscordEmbed.truncate(body, DISCORD_NOTICE_BODY_MAX))
+                .color(DiscordEmbed.COLOR_NOTICE)
+                .footer(footer(writer))
+                .timestamp(Instant.now(clock))
+                .build();
+    }
+
+    // 활동 공지 (처음 올릴 때와 재알림 모두 같은 양식, 재알림은 제목 앞에 [재알림])
+    // ┃ 🔔 활동 공지가 올라왔어요 · 📚 위클리 TIL
+    // ┃ 위클리 TIL 1회차 공지          ← 누르면 활동 페이지로 이동
+    // ┃ 본문 (300자까지)
+    // ┃ 📚 활동으로 이동
+    // ┃ ✍️ 작성자 · Project VOID · 오늘 오후 6:30
+    private DiscordEmbed activityNoticeEmbed(Notice notice, boolean remind, String writer, String body) {
         String activityName = activityRepository.findById(notice.getActivityId())
                 .map(activity -> activity.getName())
                 .orElse(null);
 
-        String message = DiscordMessageFormatter.compose(
-                DiscordMessageFormatter.userMentions(userIds),
-                "**[ 🔔 활동 공지입니다 ]**",
-                "## " + notice.getTitle());
-        if (activityName != null) {
-            message += "\n📚 " + activityName;
+        String activityUrl = frontLinks.activity(notice.getActivityId());
+        String description = DiscordEmbed.truncate(body, DISCORD_ACTIVITY_NOTICE_BODY_MAX);
+        if (activityUrl != null) {
+            String link = "**[📚 활동으로 이동](" + activityUrl + ")**";
+            description = description.isEmpty() ? link : description + "\n\n" + link;
         }
-        return new DiscordNoticeEvent(notice.getTeamId(), message, false, Set.of(), Set.copyOf(userIds));
+
+        return DiscordEmbed.builder()
+                .author("🔔 활동 공지가 올라왔어요" + (activityName == null ? "" : " · 📚 " + activityName))
+                .title(remind ? "[재알림] " + notice.getTitle() : notice.getTitle())
+                .url(activityUrl)
+                .description(description)
+                .color(DiscordEmbed.COLOR_ACTIVITY_NOTICE)
+                .footer(footer(writer))
+                .timestamp(Instant.now(clock))
+                .build();
+    }
+
+    private static String footer(String writer) {
+        return writer == null
+                ? DiscordEmbed.SERVICE_NAME
+                : "✍️ " + writer + " · " + DiscordEmbed.SERVICE_NAME;
+    }
+
+    // 지금 활동에 참여 중인 가입 완료 팀원 (작성자 제외)
+    private List<Long> activityParticipantIds(Notice notice) {
+        List<Long> participantIds = activityMemberRepository.findMemberIdsByActivityId(notice.getActivityId());
+        if (participantIds.isEmpty()) {
+            return List.of();
+        }
+        return memberRepository.findJoinedIds(notice.getTeamId(), participantIds).stream()
+                .filter(id -> !id.equals(notice.getAuthorId()))
+                .toList();
     }
 
     private static <T> T requireNotNull(T value, String message) {
