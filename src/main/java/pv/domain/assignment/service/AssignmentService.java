@@ -445,7 +445,7 @@ public class AssignmentService {
     // 과제 미제출 재알림 카드
     // ┃ 📝 아직 제출하지 않은 과제가 있어요
     // ┃ 과제 제목                     ← 누르면 과제 화면으로 이동
-    // ┃ 마감 전에 꼭 제출해주세요!
+    // ┃ 마감 전에 꼭 제출해주세요! (마감이 지났으면: 마감이 지났지만 아직 제출할 수 있어요!)
     // ┃ 📝 제출하러 가기
     // ┃ ⏰ 마감
     // ┃ 12/10 (수) 23:59 · D-2
@@ -457,7 +457,9 @@ public class AssignmentService {
         }
         // 과제는 상세 페이지가 없어서 과제 화면으로 보낸다. (제출은 '내 제출물' 탭)
         String assignmentsUrl = frontLinks.assignments();
-        String description = "마감 전에 꼭 제출해주세요!";
+        // 마감 후에도 제출은 가능하다. (지각 제출로 표시)
+        boolean overdue = a.getDeadline() != null && a.getDeadline().isBefore(now);
+        String description = overdue ? "마감이 지났지만 아직 제출할 수 있어요!" : "마감 전에 꼭 제출해주세요!";
         if (assignmentsUrl != null) {
             description += "\n\n**[📝 제출하러 가기](" + assignmentsUrl + ")**";
         }

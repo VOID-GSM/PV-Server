@@ -418,7 +418,7 @@ public class NoticeService {
                         notice.getTeamId(),
                         DiscordMessageFormatter.userMentions(userIds),
                         false, Set.of(), Set.copyOf(userIds),
-                        activityNoticeEmbed(notice, writer, body));
+                        activityNoticeEmbed(notice, remind, writer, body));
             }
             case BOARD -> throw new IllegalStateException("보드 공지는 디스코드로 보내지 않습니다.");
         };
@@ -446,13 +446,13 @@ public class NoticeService {
                 .build();
     }
 
-    // 활동 공지 (처음 올릴 때와 재알림 모두 같은 양식)
+    // 활동 공지 (처음 올릴 때와 재알림 모두 같은 양식, 재알림은 제목 앞에 [재알림])
     // ┃ 🔔 활동 공지가 올라왔어요 · 📚 위클리 TIL
     // ┃ 위클리 TIL 1회차 공지          ← 누르면 활동 페이지로 이동
     // ┃ 본문 (300자까지)
     // ┃ 📚 활동으로 이동
     // ┃ ✍️ 작성자 · Project VOID · 오늘 오후 6:30
-    private DiscordEmbed activityNoticeEmbed(Notice notice, String writer, String body) {
+    private DiscordEmbed activityNoticeEmbed(Notice notice, boolean remind, String writer, String body) {
         String activityName = activityRepository.findById(notice.getActivityId())
                 .map(activity -> activity.getName())
                 .orElse(null);
@@ -466,7 +466,7 @@ public class NoticeService {
 
         return DiscordEmbed.builder()
                 .author("🔔 활동 공지가 올라왔어요" + (activityName == null ? "" : " · 📚 " + activityName))
-                .title(notice.getTitle())
+                .title(remind ? "[재알림] " + notice.getTitle() : notice.getTitle())
                 .url(activityUrl)
                 .description(description)
                 .color(DiscordEmbed.COLOR_ACTIVITY_NOTICE)
